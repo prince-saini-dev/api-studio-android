@@ -2,6 +2,8 @@ package cloud.apistudio.sample
 
 import android.app.Activity
 import android.os.Bundle
+import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.TextView
 import cloud.apistudio.ApiStudio
 import cloud.apistudio.ApiStudioInterceptor
@@ -20,7 +22,14 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(TextView(this).apply { text = "API Studio sample" })
+        setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            fitsSystemWindows = true
+            addView(TextView(context).apply { text = "API Studio sample" })
+            addView(Button(context).apply { text = "Send requests"; setOnClickListener { Thread(::requests).start() } })
+            addView(Button(context).apply { text = "Report a problem"; setOnClickListener { ApiStudio.reportProblem(this@MainActivity) } })
+            addView(Button(context).apply { text = "Crash"; setOnClickListener { error("Sample crash from a tap") } })
+        })
         when (intent.getStringExtra("action")) {
             "requests" -> Thread(::requests).start()
             "crash" -> {

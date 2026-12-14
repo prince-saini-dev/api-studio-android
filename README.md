@@ -27,7 +27,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 dependencies {
-    implementation("com.github.prince-saini-dev:api-studio-android:0.1.0")
+    implementation("com.github.prince-saini-dev:api-studio-android:0.2.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0") // you most likely have this already
 }
 ```
@@ -94,6 +94,36 @@ ApiStudio.addBreadcrumb(Breadcrumb(category = "user", message = "Tapped Pay", le
 ApiStudio.flush() // sends now, in the background (otherwise every 10 s, at once on errors and when the app goes to the background)
 ```
 
+### 5. Problem reports from your users
+
+With the activity trail on, the SDK keeps a timeline of screens, taps, API calls, app pauses, outages
+and crashes on the device, across launches. A user can send it to your support team as one PDF. This
+works **without an API key**: use `ApiStudio.init(this, options)`.
+
+```kotlin
+ApiStudio.init(this, "YOUR_API_KEY", ApiStudioOptions().apply {
+    activityTrail = ActivityTrailOptions().apply {
+        reportContext = ReportContext { mapOf("last_sync" to prefs.lastSync, "pending_orders" to db.pendingOrders()) }
+    }
+})
+
+reportButton.setOnClickListener { ApiStudio.reportProblem(this) } // asks what went wrong, then opens the share sheet
+```
+
+Activities and taps on views are recorded automatically. For Compose, fragments and dialogs, call
+`ApiStudio.trackScreen("Cart")` and `ApiStudio.trackTap("Pay now")`. Use `shareSupportReport(activity,
+ReportOptions(note = …))` with your own form, `buildSupportReport()` (off the main thread) for your own
+upload, and `clearActivityTrail()` on sign-out.
+
+Off by default. While it is on, the trail and the last 50 API calls (redacted, bodies cut at 8,000
+characters) are stored on the device for up to 7 days. Nothing is sent until the user shares a report.
+Tell your users what a report contains. What the user types is never recorded, but the visible text of
+a tapped control is, unless you set `recordTapText` to `false`.
+
+When an API call gets no response, the SDK opens a connection to your API's host, `cloudflare.com` and
+`8.8.8.8` (no data is sent) to tell a missing internet from a server problem. Turn it off with
+`trackConnectivity = false`.
+
 ## What it does
 
 | | |
@@ -128,6 +158,7 @@ a single low-priority daemon thread.
 | `maxBodyBytes` | `65536` | |
 | `flushIntervalMs` | `10000` | How long logs wait to go together. 50 logs go at once; a failed call shortens it to 2 s. |
 | `maxQueueSize` | `500` | Per queue |
+| `activityTrail` | `null` | On-device timeline for problem reports |
 | `beforeSendLog`, `beforeSendError` | none | Change or drop (return `null`) an item, as a `JSONObject` |
 | `debug` | `false` | Logcat diagnostics |
 
@@ -135,7 +166,7 @@ a single low-priority daemon thread.
 
 - **NDK (native) crashes.** Only JVM/Kotlin exceptions are caught. Native signals (SIGSEGV and
   similar) in C/C++ code, or in libraries such as some image and video codecs, are not caught.
-- **ANRs.** No watchdog. On API 30+ these could be read on next launch from
+- **ANRs.** No watchdog. A problem report does say when a launch stopped while the app was in use. On API 30+ these could be read on next launch from
   `ActivityManager.getHistoricalProcessExitReasons`.
 - **R8 / ProGuard mapping upload.** Obfuscated release builds send obfuscated traces (`a.b.c(SourceFile:1)`).
   These still group, but they are not readable until mapping upload and backend deobfuscation exist.
@@ -144,7 +175,7 @@ a single low-priority daemon thread.
 - **Other HTTP stacks.** `HttpURLConnection`, Ktor (non-OkHttp engines), Volley and Cronet are not
   instrumented. Ktor with the OkHttp engine works if you add the interceptor to its `OkHttpClient`.
 - **Performance snapshots** (`POST /api/v1/performance`) are not sent.
-- **Automatic breadcrumbs** for navigation and lifecycle are not recorded; add them with `addBreadcrumb`.
+- **Automatic breadcrumbs** for activities and taps are recorded only with `activityTrail`; otherwise add them with `addBreadcrumb`.
 - **Coroutine exceptions** that a `CoroutineExceptionHandler` handles never reach the uncaught
   handler. Report them with `captureException`.
 
@@ -179,11 +210,11 @@ cause (`java.lang.IllegalStateException: …`); the full trace with the wrapper 
 ```bash
 ./gradlew test                  # unit tests (JUnit + OkHttp MockWebServer, no device needed)
 ./gradlew assembleRelease       # api-studio-android/build/outputs/aar/
-./gradlew publishToMavenLocal   # cloud.apistudio:api-studio-android:0.1.0 in ~/.m2, for local use
+./gradlew publishToMavenLocal   # cloud.apistudio:api-studio-android:0.2.0 in ~/.m2, for local use
 ```
 
 You need JDK 17 or newer and an Android SDK with platform 35 (set `sdk.dir` in `local.properties` or `ANDROID_HOME`).
 
 The engine (`ApiStudioClient`, queues, uploader, redaction, crash store) has no Android
-dependencies, so it is unit tested on the JVM. `ApiStudio` and `androidDevice()` are the only
-Android-specific code.
+dependencies, so it is unit tested on the JVM. `ApiStudio`,
+`androidDevice()`, `TapTracker`, `ReportPdf` and `ReportSharing` are the only Android-specific code.

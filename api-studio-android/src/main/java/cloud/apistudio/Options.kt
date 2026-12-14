@@ -82,6 +82,13 @@ public class ApiStudioOptions {
     /** Items kept per queue while offline; the oldest are dropped. */
     public var maxQueueSize: Int = 500
 
+    /**
+     * Set this to keep an on-device trail of screens, taps, API calls, outages and crashes for
+     * [ApiStudio.reportProblem]. Off (null) by default. Works without an API key. It also stores the
+     * last 50 API calls (redacted) on the device.
+     */
+    public var activityTrail: ActivityTrailOptions? = null
+
     public var beforeSendLog: BeforeSend? = null
     public var beforeSendError: BeforeSend? = null
 

@@ -44,7 +44,7 @@ public object ApiStudio {
     @JvmOverloads
     public fun init(context: Context, apiKey: String, options: ApiStudioOptions = ApiStudioOptions()) {
         try {
-            require(apiKey.isNotBlank()) { "API Studio: apiKey is required." }
+            require(apiKey.isNotBlank() || options.activityTrail != null) { "API Studio: apiKey is required (or set options.activityTrail)." }
             val appContext = context.applicationContext ?: context
             val app = packageAppInfo(appContext).let { fromPackage -> options.app?.let(fromPackage::merge) ?: fromPackage }
             options.app = app
@@ -71,6 +71,15 @@ public object ApiStudio {
         }
     }
 
+    /**
+     * Starts the SDK without an API key, for problem reports only. Needs
+     * [ApiStudioOptions.activityTrail]. Nothing leaves the device until the user shares a report.
+     */
+    @JvmStatic
+    public fun init(context: Context, options: ApiStudioOptions) {
+        init(context, "", options)
+    }
+
     @Volatile private var watchingForeground = false
 
     /**
@@ -84,18 +93,31 @@ public object ApiStudio {
         watchingForeground = true
         application.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             private var started = 0
+            private var changingConfiguration = false
 
             override fun onActivityStarted(activity: Activity) {
-                started++
+                if (started++ == 0 && !changingConfiguration) client?.onForeground()
+                changingConfiguration = false
             }
 
             override fun onActivityStopped(activity: Activity) {
                 started = maxOf(0, started - 1)
-                if (started == 0 && !activity.isChangingConfigurations) client?.onBackground()
+                if (started == 0) {
+                    changingConfiguration = activity.isChangingConfigurations
+                    if (!changingConfiguration) client?.onBackground()
+                }
             }
 
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
-            override fun onActivityResumed(activity: Activity) {}
+            override fun onActivityResumed(activity: Activity) {
+                val trail = client?.trail ?: return
+                try {
+                    if (trail.options.trackActivities) trackScreen(activity.javaClass.simpleName)
+                    if (trail.options.trackTaps) activity.window?.let(TapTracker::install)
+                } catch (_: Throwable) {
+                    // Never break an activity.
+                }
+            }
             override fun onActivityPaused(activity: Activity) {}
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
             override fun onActivityDestroyed(activity: Activity) {}
@@ -143,6 +165,56 @@ public object ApiStudio {
     @JvmOverloads
     public fun addBreadcrumb(category: String, message: String, data: Map<String, Any?>? = null) {
         client?.addBreadcrumb(Breadcrumb(category, message, data = data))
+    }
+
+    /** Records the screen the user is on. Activities are recorded for you when the activity trail is on. */
+    @JvmStatic
+    public fun trackScreen(name: String) {
+        client?.addBreadcrumb(Breadcrumb("navigation", name, data = mapOf("to" to name)))
+    }
+
+    /** Records a tap, e.g. from Compose. Taps on views are recorded for you when the activity trail is on. */
+    @JvmStatic
+    public fun trackTap(label: String) {
+        client?.addBreadcrumb(Breadcrumb("tap", "Tapped $label"))
+    }
+
+    /**
+     * Asks the user what went wrong, then shares the problem report as one PDF through the share
+     * sheet. Call it from a "Report a problem" button. Needs [ApiStudioOptions.activityTrail].
+     */
+    @JvmStatic
+    public fun reportProblem(activity: Activity) {
+        if (client?.trail == null) Log.w(TAG, "reportProblem needs options.activityTrail.") else ReportSharing.ask(activity)
+    }
+
+    /** Shares the problem report without asking anything, for when you have your own form. */
+    @JvmStatic
+    @JvmOverloads
+    public fun shareSupportReport(activity: Activity, options: ReportOptions = ReportOptions()) {
+        if (client?.trail == null) Log.w(TAG, "shareSupportReport needs options.activityTrail.") else ReportSharing.share(activity, options)
+    }
+
+    /**
+     * Builds the problem report for your own upload. Call it off the main thread.
+     * @throws IllegalStateException when the activity trail is off.
+     */
+    @JvmStatic
+    @JvmOverloads
+    public fun buildSupportReport(options: ReportOptions = ReportOptions()): SupportReport {
+        val current = checkNotNull(client) { "API Studio: call init first." }
+        val now = System.currentTimeMillis()
+        val content = current.buildReport(options, now)
+        return SupportReport(
+            pdf = ReportPdf.render(content.blocks), text = content.text, json = content.json.toString(2), findings = content.findings,
+            fileName = reportFileName(now), apiCalls = content.apiCalls, failedApiCalls = content.failedApiCalls, crashes = content.crashes,
+        )
+    }
+
+    /** Deletes the activity trail, e.g. on sign-out. */
+    @JvmStatic
+    public fun clearActivityTrail() {
+        client?.trail?.clear()
     }
 
     /** Sends everything queued now, in the background. */

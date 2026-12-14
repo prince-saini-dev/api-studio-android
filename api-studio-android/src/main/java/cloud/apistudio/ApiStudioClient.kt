@@ -74,6 +74,7 @@ public class ApiStudioClient internal constructor(
     transport: Transport = HttpUrlConnectionTransport(),
     private val executor: ScheduledExecutorService = newExecutor(),
     private val logger: (String) -> Unit = {},
+    connectivityFactory: (ActivityTrail) -> ConnectivityTracker? = { ConnectivityTracker(it) },
 ) {
     public val sessionId: String = UUID.randomUUID().toString()
     internal val baseUrl: String = options.baseUrl.trimEnd('/')
@@ -93,6 +94,13 @@ public class ApiStudioClient internal constructor(
     internal val logQueue = PersistentQueue(storageDir?.let { File(it, "logs.json") }, options.maxQueueSize, executor, ::onStorageError)
     internal val errorQueue = PersistentQueue(storageDir?.let { File(it, "errors.json") }, options.maxQueueSize, executor, ::onStorageError)
     internal val crashStore: CrashStore? = storageDir?.let { CrashStore(File(it, "crashes"), ::onStorageError) }
+    /** The on-device activity trail, when `options.activityTrail` is set. */
+    internal val trail: ActivityTrail? = options.activityTrail?.takeIf { options.enabled }
+        ?.let { ActivityTrail(it, sessionId, redactor, storageDir, executor, ::onStorageError) }
+    internal val connectivity: ConnectivityTracker? = trail?.takeIf { it.options.trackConnectivity }?.let { connectivityFactory(it) }
+
+    /** False without an API key: nothing is queued for upload or sent. */
+    private val uploads = apiKey.isNotBlank()
     private val logUploader = Uploader(
         "$baseUrl/api/v1/logs/batch", apiKey, transport, logQueue, "logs", LOG_BATCH, ::shrinkLog, ::debug,
     )
@@ -107,6 +115,14 @@ public class ApiStudioClient internal constructor(
     /** Loads what the last launch left (queues, crashes, install id) and starts sending. */
     internal fun start() {
         if (!enabled) return
+        trail?.let {
+            it.record("app", "App started", data = app?.let { a -> mapOf("version" to a.version, "build" to a.build).filterValues { v -> v != null } })
+            runInBackground(it::prune)
+        }
+        if (!uploads) {
+            runInBackground(::loadInstallId)
+            return
+        }
         runInBackground {
             loadInstallId()
             recoverCrashes()
@@ -125,6 +141,7 @@ public class ApiStudioClient internal constructor(
 
     /** Stops the timer and sends what is queued. Blocks; for tests and shutdown. */
     internal fun close() {
+        connectivity?.stop()
         timer?.cancel(false)
         timer = null
         try {
@@ -136,6 +153,7 @@ public class ApiStudioClient internal constructor(
 
     /** Stops this client without blocking: queued work (a last flush included) finishes in the background. */
     internal fun shutdownAsync() {
+        connectivity?.stop()
         timer?.cancel(false)
         timer = null
         runInBackground { flushNow(force = true) }
@@ -198,6 +216,9 @@ public class ApiStudioClient internal constructor(
             putContext(log)
             addHttpBreadcrumb(log)
             val processed = options.beforeSendLog?.let { it.process(log) ?: return } ?: log
+            trail?.apiCall(processed)
+            connectivity?.onApiCall(input.url, statusCode, input.cancelled, input.startedAtMs)
+            if (!uploads) return
             logQueue.push(processed)
             onLogQueued(failed)
         } catch (error: Throwable) {
@@ -249,8 +270,44 @@ public class ApiStudioClient internal constructor(
                 breadcrumbs.addLast(json)
                 while (breadcrumbs.size > MAX_BREADCRUMBS) breadcrumbs.removeFirst()
             }
+            addToTrail(crumb)
         } catch (error: Throwable) {
             debug("Could not add a breadcrumb: $error")
+        }
+    }
+
+    /** API calls go to the trail from [recordRequest], after `beforeSendLog`. */
+    private fun addToTrail(crumb: Breadcrumb) {
+        val trail = trail ?: return
+        if (crumb.category == "http") return
+        val to = crumb.data?.get("to") as? String ?: crumb.message?.substringAfterLast("→ ")?.trim()
+        if (crumb.category == "navigation" && to != null) trail.screen(to, crumb.timestamp)
+        else trail.record(crumb.category, crumb.message ?: crumb.category, crumb.level, crumb.data, crumb.timestamp)
+    }
+
+    /**
+     * The report's content, without the PDF. Reads files and may wait 3 s for
+     * [ActivityTrailOptions.reportContext]: not for the main thread.
+     */
+    internal fun buildReport(reportOptions: ReportOptions, now: Long = System.currentTimeMillis()): ReportContent {
+        val trail = checkNotNull(trail) { "API Studio: set options.activityTrail in init to build problem reports." }
+        val context = putContext(JSONObject())
+        connectivity?.let { context.getJSONObject("device").putIfNotNull("connection", connectionType()).putIfNotNull("internet", it.state) }
+        val custom = reportContext(trail) + reportOptions.extra
+        if (custom.isNotEmpty()) context.put("custom", toJsonValue(redactor.redactBody(custom)))
+        return ReportBuilder(trail.readEntries(), trail.readCalls(), context, reportOptions, now).build()
+    }
+
+    private fun reportContext(trail: ActivityTrail): Map<String, Any?> {
+        val provider = trail.options.reportContext ?: return emptyMap()
+        val task = java.util.concurrent.FutureTask { provider.collect() }
+        Thread(task, "ApiStudio-context").apply { isDaemon = true }.start()
+        return try {
+            task.get(3, TimeUnit.SECONDS)
+        } catch (_: java.util.concurrent.TimeoutException) {
+            mapOf("report_context_error" to "took longer than 3 seconds")
+        } catch (error: Throwable) {
+            mapOf("report_context_error" to (error.cause ?: error).toString())
         }
     }
 
@@ -266,6 +323,8 @@ public class ApiStudioClient internal constructor(
         if (!enabled) return
         try {
             buildErrorEvent(throwable, fatal = false, handled = true, tags, extra, fingerprint)?.let {
+                trail?.crash(it)
+                if (!uploads) return
                 errorQueue.push(it)
                 // Send it now with the API calls that led to it; both queues stay on disk if the
                 // app dies first, and go on the next launch.
@@ -280,7 +339,10 @@ public class ApiStudioClient internal constructor(
     public fun captureMessage(message: String, tags: Map<String, String> = emptyMap(), extra: Map<String, Any?> = emptyMap()) {
         if (!enabled) return
         try {
-            buildEvent("Message", message, null, fatal = false, handled = true, tags, extra, null)?.let(errorQueue::push)
+            buildEvent("Message", message, null, fatal = false, handled = true, tags, extra, null)?.let {
+                trail?.crash(it)
+                if (uploads) errorQueue.push(it)
+            }
         } catch (error: Throwable) {
             debug("Could not capture a message: $error")
         }
@@ -335,9 +397,13 @@ public class ApiStudioClient internal constructor(
         } catch (_: Throwable) {
             null
         } ?: return
-        val store = crashStore
-        if (store == null) errorQueue.push(event) else store.write(event)
-        logQueue.persistNow()
+        if (uploads) {
+            val store = crashStore
+            if (store == null) errorQueue.push(event) else store.write(event)
+            logQueue.persistNow()
+        }
+        trail?.crash(event)
+        trail?.flushNow()
     }
 
     /** Moves crashes saved by an earlier launch into the error queue. */
@@ -359,6 +425,7 @@ public class ApiStudioClient internal constructor(
 
     /** Sends everything queued now, in the background. Errors go first. */
     public fun flush() {
+        if (!uploads) return
         runInBackground { flushNow(force = true) }
     }
 
@@ -389,6 +456,11 @@ public class ApiStudioClient internal constructor(
 
     /** The app left the foreground: save both queues and send them, the OS may kill it any time. */
     internal fun onBackground() {
+        trail?.let {
+            it.record("app", "App paused")
+            runInBackground(it::flushNow)
+        }
+        connectivity?.onBackground()
         if (!enabled || timer == null) return
         runInBackground {
             logQueue.persistNow()
@@ -397,8 +469,15 @@ public class ApiStudioClient internal constructor(
         }
     }
 
+    /** The app came to the front, also right after it started. */
+    internal fun onForeground() {
+        trail?.record("app", "App resumed")
+        connectivity?.onForeground()
+    }
+
     /** Sends on the calling thread. */
     internal fun flushNow(force: Boolean) {
+        if (!uploads) return
         try {
             errorUploader.flush(force)
             logUploader.flush(force)

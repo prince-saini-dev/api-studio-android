@@ -57,6 +57,15 @@ public class Redactor @JvmOverloads constructor(
         }
     }
 
+    /** Scrubs `"key": value` pairs with a secret key out of free text, e.g. an error message quoting JSON. */
+    public fun redactText(text: String): String {
+        if ('"' !in text) return text
+        return JSON_PAIR.replace(text) { match ->
+            val key = match.groupValues[1]
+            if (isSecretKey(key)) "\"$key\":\"$REDACTED\"" else match.value
+        }
+    }
+
     public fun redactQuery(query: Map<String, Any>?): Map<String, Any>? {
         if (query == null) return null
         val result = LinkedHashMap<String, Any>()
@@ -80,6 +89,8 @@ public class Redactor @JvmOverloads constructor(
     }
 
     public companion object {
+        private val JSON_PAIR = Regex("\"([^\"\\\\]+)\"\\s*:\\s*(\"(?:[^\"\\\\]|\\\\.)*\"?|[^,}\\]\\s]+)")
+
         public const val REDACTED: String = "***REDACTED***"
 
         @JvmField

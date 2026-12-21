@@ -79,6 +79,14 @@ public class ApiStudioOptions {
      */
     public var flushIntervalMs: Long = 10_000
 
+    /**
+     * App analytics for the portal's Analytics page: sessions, screen views (activities
+     * automatically, the rest with [ApiStudio.trackScreen]) and your own events from
+     * [ApiStudio.trackEvent]. On whenever an API key is set; users are counted by a random install
+     * id kept on the device. Set false to send none.
+     */
+    public var analytics: Boolean = true
+
     /** Items kept per queue while offline; the oldest are dropped. */
     public var maxQueueSize: Int = 500
 

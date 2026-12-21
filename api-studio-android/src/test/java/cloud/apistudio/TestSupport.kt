@@ -14,18 +14,21 @@ internal fun testClient(
     baseUrl: String = "https://ingest.test",
     storageDir: File? = null,
     transport: Transport = Transport { _, _, _ -> 202 },
+    clock: () -> Long = System::currentTimeMillis,
     configure: ApiStudioOptions.() -> Unit = {},
 ): ApiStudioClient = ApiStudioClient(
     apiKey = "test-key",
     options = ApiStudioOptions().apply {
         this.baseUrl = baseUrl
         flushIntervalMs = 60_000
+        analytics = false // AnalyticsTest turns it on; other tests count only logs and errors.
         configure()
     },
     storageDir = storageDir,
     sdk = TEST_SDK,
     deviceProvider = { mapOf("os" to "android", "os_version" to "14", "model" to "Pixel 8") },
     transport = transport,
+    clock = clock,
 )
 
 /** Records every body posted, answering with the next status in [statuses] (then the last one again). */

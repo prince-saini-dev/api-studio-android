@@ -60,7 +60,7 @@ internal class RecordedRequest(
 )
 
 /**
- * The SDK engine: context, breadcrumbs, the two persistent queues and their uploaders.
+ * The SDK engine: context, breadcrumbs, the persistent queues (logs, errors, analytics) and their uploaders.
  * Apps use [ApiStudio]; this class has no Android dependencies so it can be unit tested on the JVM.
  * Every public method swallows its own errors: the SDK never crashes or blocks the host app.
  */
@@ -75,6 +75,7 @@ public class ApiStudioClient internal constructor(
     private val executor: ScheduledExecutorService = newExecutor(),
     private val logger: (String) -> Unit = {},
     connectivityFactory: (ActivityTrail) -> ConnectivityTracker? = { ConnectivityTracker(it) },
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
     public val sessionId: String = UUID.randomUUID().toString()
     internal val baseUrl: String = options.baseUrl.trimEnd('/')
@@ -107,6 +108,16 @@ public class ApiStudioClient internal constructor(
     private val errorUploader = Uploader(
         "$baseUrl/api/v1/errors/batch", apiKey, transport, errorQueue, "events", ERROR_BATCH, ::shrinkError, ::debug,
     )
+    internal val analyticsQueue = PersistentQueue(
+        storageDir?.let { File(it, "analytics.json") }, ANALYTICS_MAX_QUEUE, executor, ::onStorageError,
+    )
+    internal val analytics = AnalyticsState(clock)
+    /** App analytics go only with an API key, and can be turned off with `options.analytics`. */
+    private val analyticsOn: Boolean get() = uploads && enabled && options.analytics
+    private val analyticsUploader = Uploader(
+        "$baseUrl/api/v1/analytics/events", apiKey, transport, analyticsQueue, "events", ANALYTICS_BATCH, { null }, ::debug, clock,
+    )
+    @Volatile private var lastAnalyticsFlush = 0L
     @Volatile private var timer: ScheduledFuture<*>? = null
     private val failureFlushPending = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -123,6 +134,7 @@ public class ApiStudioClient internal constructor(
             runInBackground(::loadInstallId)
             return
         }
+        if (analyticsOn) startSession()
         runInBackground {
             loadInstallId()
             recoverCrashes()
@@ -184,6 +196,68 @@ public class ApiStudioClient internal constructor(
         user?.let { json.put("user", it.toJson()) }
         json.put("sdk", toJsonValue(sdk))
         return json
+    }
+
+    // ---- analytics ------------------------------------------------------
+
+    /** Records one of the app's own events for the portal's Analytics page. */
+    @JvmOverloads
+    public fun trackEvent(name: String, parameters: Map<String, Any?>? = null) {
+        if (!analyticsOn) return
+        try {
+            queueAnalytics(analytics.event(name, installId, parameters) ?: return)
+        } catch (error: Throwable) {
+            debug("Could not record an event: $error")
+        }
+    }
+
+    /** Records a `screen_view`; a repeat of the screen already on top is ignored. */
+    @JvmOverloads
+    public fun trackScreen(name: String, parameters: Map<String, Any?>? = null) {
+        if (!analyticsOn) return
+        try {
+            analytics.enterScreen(name) ?: return
+            queueAnalytics(analytics.event("screen_view", installId, parameters) ?: return)
+        } catch (error: Throwable) {
+            debug("Could not record a screen: $error")
+        }
+    }
+
+    private fun startSession() {
+        analytics.newSession()
+        val app = app
+        trackEvent(
+            "session_start",
+            linkedMapOf(
+                "platform" to "android",
+                "os_version" to device["os_version"],
+                "app_version" to app?.version,
+                "app_build" to app?.build,
+                "sdk" to "android",
+                "sdk_version" to sdk["version"],
+            ).filterValues { it != null },
+        )
+    }
+
+    /**
+     * Queues on the SDK thread: the install id (the anonymous user) is read from disk there first,
+     * so events recorded right after launch still carry it.
+     */
+    private fun queueAnalytics(event: JSONObject) {
+        runInBackground {
+            if (!event.has("anonymous_user_id")) {
+                if (installId == null) loadInstallId()
+                event.putIfNotNull("anonymous_user_id", installId)
+            }
+            analyticsQueue.push(event)
+            if (timer != null && analyticsQueue.size >= ANALYTICS_BATCH) flushAnalytics(force = false)
+        }
+    }
+
+    private fun flushAnalytics(force: Boolean) {
+        if (!analyticsOn) return
+        lastAnalyticsFlush = clock()
+        analyticsUploader.flush(force)
     }
 
     // ---- network --------------------------------------------------------
@@ -404,6 +478,7 @@ public class ApiStudioClient internal constructor(
         }
         trail?.crash(event)
         trail?.flushNow()
+        if (analyticsOn) analyticsQueue.persistNow()
     }
 
     /** Moves crashes saved by an earlier launch into the error queue. */
@@ -461,10 +536,12 @@ public class ApiStudioClient internal constructor(
             runInBackground(it::flushNow)
         }
         connectivity?.onBackground()
+        analytics.onBackground()
         if (!enabled || timer == null) return
         runInBackground {
             logQueue.persistNow()
             errorQueue.persistNow()
+            analyticsQueue.persistNow()
             flushNow(force = true)
         }
     }
@@ -473,6 +550,7 @@ public class ApiStudioClient internal constructor(
     internal fun onForeground() {
         trail?.record("app", "App resumed")
         connectivity?.onForeground()
+        if (analytics.onForeground() && analyticsOn) startSession()
     }
 
     /** Sends on the calling thread. */
@@ -481,6 +559,9 @@ public class ApiStudioClient internal constructor(
         try {
             errorUploader.flush(force)
             logUploader.flush(force)
+            if (force || clock() - lastAnalyticsFlush >= ANALYTICS_FLUSH_MS || analyticsQueue.size >= ANALYTICS_BATCH) {
+                flushAnalytics(force)
+            }
         } catch (error: Throwable) {
             debug("Flush failed: $error")
         }

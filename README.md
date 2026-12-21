@@ -140,6 +140,7 @@ When an API call gets no response, the SDK opens a connection to your API's host
 | Context | `session_id` (per launch), `device` (`os`, `os_version`, `model`, `manufacturer`, `brand`, `api_level`, `abi`, `is_emulator`, `install_id`), `app` (label, versionName, versionCode), `user`, and `sdk` = `{name: "api_studio.android", platform: "android"}`. |
 | Own uploads | Sent with `HttpURLConnection` (gzipped, with each header set once), so they never pass through your OkHttp client. URLs under `baseUrl` are never logged. |
 | Breadcrumbs | The last 100, oldest first. Messages are cut at 300 characters. Every HTTP call adds one. |
+| App analytics | `POST /api/v1/analytics/events`, 50 per batch, every 30 s and when the app goes to the background. `session_start` on launch and after 30 min or more in the background; `screen_view` for every activity (and `ApiStudio.trackScreen(name)` for fragments and Compose); your own events from `ApiStudio.trackEvent("purchase", mapOf("plan" to "pro"))`. Users are counted by `install_id`, a random id kept on the device. Names are cut at 100 characters; parameters keep 25 keys. Queued in `filesDir/apistudio/analytics.json` (up to 1,000). |
 
 The SDK never throws into your app and never blocks the main thread on the network. Uploads run on
 a single low-priority daemon thread.
@@ -159,6 +160,7 @@ a single low-priority daemon thread.
 | `flushIntervalMs` | `10000` | How long logs wait to go together. 50 logs go at once; a failed call shortens it to 2 s. |
 | `maxQueueSize` | `500` | Per queue |
 | `activityTrail` | `null` | On-device timeline for problem reports |
+| `analytics` | `true` | Sessions, screens and your events for the portal's Analytics page (needs an API key) |
 | `beforeSendLog`, `beforeSendError` | none | Change or drop (return `null`) an item, as a `JSONObject` |
 | `debug` | `false` | Logcat diagnostics |
 

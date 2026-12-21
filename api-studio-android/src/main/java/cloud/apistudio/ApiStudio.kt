@@ -10,7 +10,7 @@ import android.util.Log
 import java.io.File
 
 /**
- * API Studio for Android: API logs, crashes and errors.
+ * API Studio for Android: API logs, crashes and errors, and app analytics.
  *
  * ```
  * class App : Application() {
@@ -110,9 +110,12 @@ public object ApiStudio {
 
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
             override fun onActivityResumed(activity: Activity) {
-                val trail = client?.trail ?: return
+                val current = client ?: return
                 try {
-                    if (trail.options.trackActivities) trackScreen(activity.javaClass.simpleName)
+                    val name = activity.javaClass.simpleName
+                    current.trackScreen(name)
+                    val trail = current.trail ?: return
+                    if (trail.options.trackActivities) current.addBreadcrumb(navigation(name))
                     if (trail.options.trackTaps) activity.window?.let(TapTracker::install)
                 } catch (_: Throwable) {
                     // Never break an activity.
@@ -167,11 +170,32 @@ public object ApiStudio {
         client?.addBreadcrumb(Breadcrumb(category, message, data = data))
     }
 
-    /** Records the screen the user is on. Activities are recorded for you when the activity trail is on. */
+    /**
+     * Records the screen the user is on, for the portal's Analytics page and the activity trail.
+     * Activities are recorded for you; use it for fragments and Compose destinations. A repeat of
+     * the screen already on top is ignored by analytics.
+     */
     @JvmStatic
-    public fun trackScreen(name: String) {
-        client?.addBreadcrumb(Breadcrumb("navigation", name, data = mapOf("to" to name)))
+    @JvmOverloads
+    public fun trackScreen(name: String, parameters: Map<String, Any?>? = null) {
+        val current = client ?: return
+        current.addBreadcrumb(navigation(name))
+        current.trackScreen(name, parameters)
     }
+
+    /**
+     * Records one of your app's own events for the portal's Analytics page, e.g.
+     * `ApiStudio.trackEvent("purchase", mapOf("plan" to "pro"))`. Names are cut at 100 characters;
+     * [parameters] keep the first 25 keys, with numbers, booleans and strings (cut at 500
+     * characters). Do not put personal data in them. Needs an API key.
+     */
+    @JvmStatic
+    @JvmOverloads
+    public fun trackEvent(name: String, parameters: Map<String, Any?>? = null) {
+        client?.trackEvent(name, parameters)
+    }
+
+    private fun navigation(name: String) = Breadcrumb("navigation", name, data = mapOf("to" to name))
 
     /** Records a tap, e.g. from Compose. Taps on views are recorded for you when the activity trail is on. */
     @JvmStatic
